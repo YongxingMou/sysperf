@@ -10,7 +10,7 @@
 #
 # Analyse the result on the host with:  sysperf.py analyze <dir>/trace.dat
 
-ALL_MODS="sched irq freq idle mem block wq gpu display"
+ALL_MODS="sched irq freq idle mem block wq gpu display kms"
 
 usage() {
 	cat <<EOF
@@ -19,6 +19,9 @@ usage: $0 [options] [-- command [args]]
   -t sec      record duration (default 10), ignored when a command is given
   -m mods     comma separated modules (default sched,irq,freq,idle,mem)
               available: $ALL_MODS syscall all
+              (kms adds kprobes on the KMS ioctls, panel/bridge power and
+              DPU/MDSS runtime PM; mark test steps with
+              echo "<X>_STEP <name> begin|end" > trace_marker)
   -e sys:evt  extra event, may be repeated (e.g. -e kprobes/myprobe -e msm)
   -k 'def'    kprobe_events line, may be repeated, e.g.
               -k 'p:my_commit msm_atomic_commit_tail state=\$arg1:x64'
@@ -64,8 +67,50 @@ mod_events() {
 		      dpu:dpu_crtc_frame_event_done dpu:dpu_enc_frame_done_cb
 		      dpu:dpu_enc_frame_done_timeout dpu:dpu_enc_underrun_cb
 		      dpu:dpu_core_perf_update_clk" ;;
+	# KMS commit path: everything of "display" plus the msm atomic commit, DPU
+	# plane/mixer setup, CTL flush, modeset (encoder/crtc/RM) and runtime PM
+	kms)	echo "$(mod_events display)
+		      drm:drm_vblank_event_queued drm:drm_vblank_event_delivered
+		      drm_msm_atomic:msm_atomic_commit_tail_start drm_msm_atomic:msm_atomic_commit_tail_finish
+		      drm_msm_atomic:msm_atomic_wait_flush_start drm_msm_atomic:msm_atomic_wait_flush_finish
+		      drm_msm_atomic:msm_atomic_flush_commit
+		      drm_msm_atomic:msm_atomic_async_commit_start drm_msm_atomic:msm_atomic_async_commit_finish
+		      dpu:dpu_crtc_setup_mixer dpu:dpu_plane_disable dpu:dpu_crtc_setup_lm_bounds
+		      dpu:dpu_hw_ctl_trigger_pending_flush dpu:dpu_enc_trigger_flush
+		      dpu:dpu_enc_enable dpu:dpu_enc_disable dpu:dpu_enc_mode_set
+		      dpu:dpu_crtc_enable dpu:dpu_crtc_disable dpu:dpu_crtc_complete_commit
+		      dpu:dpu_rm_reserve_lms dpu:dpu_rm_reserve_ctls dpu:dpu_rm_reserve_intf
+		      dpu:dpu_perf_crtc_update
+		      rpm:rpm_suspend rpm:rpm_resume rpm:rpm_return_int" ;;
 	syscall) echo "raw_syscalls:sys_enter raw_syscalls:sys_exit" ;;
 	*)	echo "unknown module: $1" >&2; usage 1 ;;
+	esac
+}
+
+# kprobes a module needs because there is no tracepoint (same syntax as -k).
+# Entry "kms_<f>" and return "kms_<f>_ret" are paired by the analyzer. Symbols
+# missing from this kernel (or not loaded modules) are skipped.
+mod_probes() {
+	case "$1" in
+	kms)
+		for f in drm_mode_atomic_ioctl drm_mode_setcrtc drm_mode_setplane \
+			drm_mode_page_flip_ioctl drm_mode_cursor_ioctl drm_mode_obj_set_property_ioctl \
+			drm_mode_rmfb_ioctl drm_mode_getconnector drm_release \
+			drm_panel_prepare drm_panel_enable drm_panel_disable drm_panel_unprepare \
+			msm_edp_bridge_atomic_enable msm_edp_bridge_atomic_disable \
+			msm_dp_ctrl_on_link msm_dp_ctrl_on_stream \
+			dpu_runtime_suspend dpu_runtime_resume mdss_runtime_suspend mdss_runtime_resume; do
+			echo "p:kms_$f $f"
+			echo "r:kms_${f}_ret $f ret=\$retval:s32"
+		done
+		# source/destination rectangle of every SSPP that is programmed (the
+		# dpu_crtc_setup_mixer tracepoint has them as struct drm_rect, which
+		# trace-cmd cannot decode). dpu_hw_sspp_setup_rects(pipe, cfg):
+		#   pipe->sspp at 0, pipe->multirect_index at 8, sspp->idx (enum dpu_sspp) at 24,
+		#   cfg->src_rect / dst_rect = {x1, y1, x2, y2} at 0 / 16
+		echo "p:kms_sspp_rects dpu_hw_sspp_setup_rects sspp=+24(+0(\$arg1)):u32 rect=+8(\$arg1):u32" \
+		     "sx1=+0(\$arg2):s32 sy1=+4(\$arg2):s32 sx2=+8(\$arg2):s32 sy2=+12(\$arg2):s32" \
+		     "dx1=+16(\$arg2):s32 dy1=+20(\$arg2):s32 dx2=+24(\$arg2):s32 dy2=+28(\$arg2):s32" ;;
 	esac
 }
 
@@ -273,7 +318,10 @@ ENABLED=""
 MISSING=""
 for m in $MODS; do
 	[ "$m" = mem ] && WANT_MEM=1
+	PROBES="$PROBES$(mod_probes "$m")
+"
 	for e in $(mod_events "$m"); do
+		case " $ENABLED $MISSING " in *" $e "*) continue ;; esac	# kms includes display
 		if [ -d "$TRACEFS/events/${e%%:*}/${e#*:}" ]; then
 			EVOPTS="$EVOPTS -e $e"
 			ENABLED="$ENABLED $e"
@@ -292,14 +340,18 @@ PROBE_EVENTS=""
 if [ -n "$PROBES" ]; then
 	echo "$PROBES" | while IFS= read -r def; do
 		[ -n "$def" ] || continue
-		echo "$def" >> "$TRACEFS/kprobe_events" ||
-			{ echo "kprobe failed: $def" >&2; tail -n 3 "$TRACEFS/error_log" >&2; }
+		echo "$def" >> "$TRACEFS/kprobe_events" 2>/dev/null ||
+			echo "kprobe skipped: $def" >&2
 	done
 	PROBE_EVENTS=$(echo "$PROBES" | while IFS= read -r def; do
 		[ -n "$def" ] && probe_event "$def"
 	done)
 	for e in $PROBE_EVENTS; do
-		[ -d "$TRACEFS/events/$e" ] && EXTRA="$EXTRA $e"
+		if [ -d "$TRACEFS/events/$e" ]; then
+			EXTRA="$EXTRA $e"
+		else
+			MISSING="$MISSING $e"
+		fi
 	done
 fi
 for e in $EXTRA; do

@@ -67,7 +67,7 @@ def main():
     s.add_argument("trace", help="trace.dat, its directory, or a saved `trace-cmd report -t -R` text")
     s.add_argument("-o", "--outdir", help="output directory (default: <trace dir>/report)")
     s.add_argument("-m", "--modules", help="only these analyzers, comma separated "
-                   "(sched,irq,freq,idle,mem,block,wq,gpu,display)")
+                   "(sched,irq,freq,idle,mem,block,wq,gpu,display,kms)")
     s.add_argument("--start", type=float, help="skip the first N seconds")
     s.add_argument("--end", type=float, help="stop N seconds after the trace start")
     s.add_argument("--top", type=int, default=30, help="rows in the Top-N tables")

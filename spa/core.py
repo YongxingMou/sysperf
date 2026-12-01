@@ -1,7 +1,8 @@
 """Analyzer framework: registry, dispatch, statistics and widget builders.
 
 An analyzer is a class decorated with @register. It handles ftrace events with
-methods named on_<event>(ev) and sysperf markers with mark_<kind>(ev, fields),
+methods named on_<event>(ev), sysperf markers with mark_<kind>(ev, fields) and,
+optionally, every other trace_marker line with user_mark(ev, text),
 then returns its report from result() as a list of widgets (see the widget
 builders at the end of this file). The web UI and the text report render the
 widgets generically, so a new analyzer needs no UI code.

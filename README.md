@@ -22,6 +22,8 @@ PC    sysperf.py analyze ──trace-cmd report -R──> 各分析模块 ──
 | `board/t3k.py` | 通过 t3000 bridge 操作板子：`shell` / `bg` / `push` / `pull` |
 | `board/run.py` | 一键：推送 → 板上录制 → 拉回 → 分析 |
 | `board/mix.sh` | 测试负载：stress-ng + dd 读 UFS + modetest 翻页 |
+| `board/kms_steps.sh` | KMS 测试负载：运行 `kms_steps`（atomic：modeset、翻页、overlay、缩放、移动、关闭、退出），用 `--push` 推送程序 |
+| `board/modetest_steps.sh` | KMS 测试负载：libdrm modetest 9 步（legacy SETCRTC / PAGE_FLIP / SETPLANE / 缩放 / 光标，atomic 平面 / NV12 / 阻塞翻页） |
 | `data/<name>/` | 拉回来的数据，`report/` 下是报告 |
 
 ## 快速使用（hamoa-evk，经 t3000 bridge）
@@ -34,7 +36,12 @@ python board/run.py idle -- -t 10                       # 空载 10 秒，默认
 python board/run.py mix --workload board/mix.sh -- -m all   # 跑负载脚本，全部模块
 python board/run.py ui --serve -- -m sched,gpu,display -t 20     # 采完直接起 Web 服务
 python board/run.py kp --workload board/mix.sh -- -m sched,display -k 'p:my_commit msm_atomic_commit_tail' -k 'r:my_commit_ret msm_atomic_commit_tail'
+# KMS 提交路径，按测试步骤分析（测试程序用 --push 一起推到 /sysperf_bin）
+python board/run.py kms --workload board/kms_steps.sh --push <path>/kms_steps -- -m sched,irq,kms -b 32768
+python board/run.py modetest --workload board/modetest_steps.sh --push <path>/modetest:/sysperf_bin/modetest -- -m sched,irq,kms -b 65536
 ```
+
+`--push LOCAL[:REMOTE]` 可以重复，把测试程序、数据等推到板上（默认 `/sysperf_bin/<文件名>`，并 `chmod 755`）。
 
 采集时长：带 `--workload` 时等于负载脚本的运行时间（`-t` 不起作用，`mix.sh` 约 9 秒）；
 不带时由 `-t` 决定，默认 10 秒。`run.py` 最多等 `--timeout` 秒（默认 600，写在 `--` 前面）。
@@ -90,8 +97,20 @@ sysperf-record.sh [-t sec] [-m mods] [-e sys:evt]... [-k kprobe]... [-o dir] [-b
 | `wq` | workqueue_execute_start/end | — |
 | `gpu` | drm_msm_gpu: submit / retired / freq / suspend / resume / gem_shrink | — |
 | `display` | drm_vblank_event, dpu kms_commit / kickoff / frame_done / timeout / underrun / core clk | — |
+| `kms` | `display` 的全部事件，加上 msm atomic commit_tail / wait_flush / async_commit、dpu crtc_setup_mixer / lm_bounds / plane_disable / enc_trigger_flush / enc_enable / enc_disable / crtc_enable / crtc_disable / rm_reserve / perf_crtc_update、drm vblank_event_delivered、rpm suspend / resume | 自动创建 kprobe（见下） |
 | `syscall` | raw_syscalls（量大，`all` 不包含） | — |
 
+- `kms` 模块自动创建的 kprobe（入口 `kms_<函数>`，返回 `kms_<函数>_ret`，带 `ret`）：
+  KMS ioctl（`drm_mode_atomic_ioctl`、`setcrtc`、`setplane`、`page_flip_ioctl`、`cursor_ioctl`、
+  `obj_set_property_ioctl`、`rmfb_ioctl`、`getconnector`、`drm_release`），面板 / eDP bridge / DP link 电源
+  （`drm_panel_prepare/enable/disable/unprepare`、`msm_edp_bridge_atomic_enable/disable`、`msm_dp_ctrl_on_link/stream`），
+  runtime PM（`dpu_runtime_suspend/resume`、`mdss_runtime_suspend/resume`），以及
+  `kms_sspp_rects`（`dpu_hw_sspp_setup_rects` 的 SSPP 编号和源 / 目标矩形）。
+  `dpu_crtc_setup_mixer` 的矩形是 `struct drm_rect`，trace-cmd 解不出来，所以用这个 kprobe 补。
+  它按结构体偏移取值（`pipe->sspp` 在 0，`multirect_index` 在 8，`sspp->idx` 在 24），
+  `dpu_hw_sspp.h` 里这几个结构体改了布局时要同步修改。内核里没有的符号会跳过，记进 `missing_events`
+- 测试步骤：负载往 trace_marker 写 `<X>_STEP <名字> begin` / `<X>_STEP <名字> end`（如 `KMS_STEP`、`MT_STEP`），
+  `kms` 分析会按步骤切开统计
 - 当前内核里没有的事件会自动跳过，并写进 `meta.txt` 的 `missing_events`
 - `-e` 可以追加任意已存在的事件；没有专门分析模块的事件，会出现在「事件 / Probes」页：触发频率曲线、次数、字段样例
 - `-k '<kprobe_events 行>'` 可重复：录制前创建 kprobe 并自动 `-e`，录完再删掉。例：
@@ -116,6 +135,7 @@ sysperf-record.sh [-t sec] [-m mods] [-e sys:evt]... [-k kprobe]... [-o dir] [-b
 | Workqueue | 按函数的次数 / 总时间 / 最大时间、最长单次执行 |
 | GPU | GPU 忙碌率、频率、按进程的 submit 和 GPU 时间、submit→retire 延迟 |
 | 显示 | vblank 刷新率和间隔、kickoff→frame done、DPU core clock、underrun / timeout |
+| KMS 提交（按步骤） | 每个 `<X>_STEP` 步骤：ioctl 次数和耗时（kprobe 配对）、commit 次数、执行 commit_tail 的线程、阻塞 / 异步、commit_tail 和 wait_flush 耗时、async（光标）flush、modeset / 面板 / runtime PM 时序（带耗时）、平面 → SSPP（格式、源 / 目标尺寸、是否缩放）、mixer 数、CTL_FLUSH（按位解码）、显示设备 rpm 调用、vblank 和 flip 事件；CPU 时间线上多一条「kms commit」细条 |
 | 事件 / Probes | 所有事件计数、未分析事件（kprobe 等）、trace_marker、ring buffer 丢失 |
 
 交互：
@@ -162,7 +182,9 @@ class MyProbe(Analyzer):
         return [tiles([tile("次数", self.lat.n, "int"), tile("最大", self.lat.max / 1000, "us")])]
 ```
 
-`mark_<kind>(ev, fields)` 处理 sysperf 采样写进来的 `sysperf <kind> k=v ...` marker。
+`mark_<kind>(ev, fields)` 处理 sysperf 采样写进来的 `sysperf <kind> k=v ...` marker；
+定义了 `user_mark(ev, text)` 的分析器还会收到其它所有 trace_marker 文本（`kms` 用它切分测试步骤）。
+事件名在运行时才确定时（例如按列表生成的 kprobe），可以重载 `handlers()` 返回 `{事件名: 函数}`。
 可用的 widget 有：`tiles`、`table`、`line`、`bars`、`hist`、`stack`、`heatmap`、`text`，
 Web 和文本报告会自动渲染，不需要写前端代码。
 

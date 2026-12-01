@@ -13,6 +13,7 @@ examples:
   run.py idle -- -t 10
   run.py mix --workload board/mix.sh -- -m all
   run.py kp --workload board/mix.sh -- -m sched,display -k 'p:my_commit msm_atomic_commit_tail'
+  run.py kms --workload board/kms_steps.sh --push <dir>/kms_steps -- -m sched,irq,kms
 """
 import argparse
 import os
@@ -35,6 +36,9 @@ def main():
     ap.add_argument("name", help="capture name: board /sysperf/<name>, host data/<name>")
     ap.add_argument("--host", default="10.64.68.116")
     ap.add_argument("--workload", help="script to push and run as the traced command")
+    ap.add_argument("--push", action="append", default=[], metavar="LOCAL[:REMOTE]",
+                    help="extra file for the workload (test binary, data), may be repeated; "
+                         "default REMOTE is %s/<basename>" % BIN)
     ap.add_argument("--timeout", type=int, default=600, help="seconds to wait for the capture")
     ap.add_argument("--no-analyze", action="store_true")
     ap.add_argument("--serve", action="store_true", help="serve the report afterwards")
@@ -52,6 +56,11 @@ def main():
     for src, dst in ((os.path.join(TOP, "bin", "trace-cmd"), BIN + "/trace-cmd"),
                      (os.path.join(TOP, "sysperf-record.sh"), BIN + "/sysperf-record.sh")):
         t3k.show(c.adb_push(t3k.win_path(src), dst, timeout=120))
+    for p in a.push:
+        src, _, dst = p.partition(":")
+        dst = dst or BIN + "/" + os.path.basename(src)
+        t3k.show(c.adb_push(t3k.win_path(src), dst, timeout=300))
+        t3k.show(c.adb("shell chmod 755 " + dst))
     wl = []
     if a.workload:
         wl = ["--", "sh", BIN + "/" + os.path.basename(a.workload)]

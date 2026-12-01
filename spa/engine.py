@@ -22,6 +22,8 @@ def run(path, opts, log=print):
     events = next(a for a in active if a.name == "events")
     dispatch = {}
     marks = {}
+    # analyzers that want the user trace_marker text (e.g. "KMS_STEP A begin")
+    umarks = [a.user_mark for a in active if hasattr(a, "user_mark")]
     for a in active:
         for name, fn in a.handlers().items():
             dispatch.setdefault(name, []).append(fn)
@@ -41,7 +43,7 @@ def run(path, opts, log=print):
         if ev.pid and ev.comm != "<...>":
             comm[ev.pid] = ev.comm
         if ev.name == "print":
-            _marker(ctx, ev, marks, events)
+            _marker(ctx, ev, marks, events, umarks)
             continue
         hs = dispatch.get(ev.name)
         any_event(ev, hs is not None)
@@ -82,13 +84,15 @@ def run(path, opts, log=print):
     }
 
 
-def _marker(ctx, ev, marks, events):
+def _marker(ctx, ev, marks, events, umarks=()):
     rest = ev.rest
     i = rest.find("buf=")
     text = rest[i + 4:] if i >= 0 else rest
     if not text.startswith("sysperf "):
         events.any_event(ev, True)
         events.user_marker(ev, text)
+        for h in umarks:
+            h(ev, text.strip())
         return
     kind, _, body = text[8:].partition(" ")
     f = parse_fields(body)
