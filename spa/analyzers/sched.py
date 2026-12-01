@@ -325,5 +325,7 @@ class Sched(Analyzer):
                  for c in cpus]
         return {"type": "timeline", "title": "CPU 时间线", "tasks": tasks, "top": top,
                 "lanes": lanes, "overlays": ctx.overlays, "end_us": ctx.window // 1000,
-                "note": ("滚轮缩放、拖动平移、双击复位；颜色 = 运行时间最长的 7 个名称，其余为灰色"
+                "events": ctx.raw.export(ctx.event_system) if ctx.raw else None,
+                "markers": ctx.user_marks,
+                "note": ("颜色 = 运行时间最长的 7 个名称，其余为灰色；竖线 = trace_marker 打点"
                          + ("；切片数超过 --max-slices，后面的已截断" if self.truncated else ""))}

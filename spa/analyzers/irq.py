@@ -86,7 +86,7 @@ class Irq(Analyzer):
     def finish(self):
         if self.overlay:
             self.ctx.overlays.append({
-                "name": "irq/softirq", "labels": self.labels,
+                "name": "irq/softirq", "labels": self.labels, "events": "^(irq_handler|softirq)_",
                 "lanes": {str(c): list(s) for c, s in self.overlay.items()}})
 
     def headline(self):

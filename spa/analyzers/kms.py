@@ -307,6 +307,7 @@ class Kms(Analyzer):
             self.cur.t1 = self.ctx.t1
         if self.overlay:
             self.ctx.overlays.append({"name": "kms commit", "labels": self.labels,
+                                      "events": "^(msm_atomic|kms_|dpu_|drm_vblank)",
                                       "lanes": {str(c): list(s) for c, s in self.overlay.items()}})
 
     # ---- report

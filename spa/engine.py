@@ -15,6 +15,7 @@ def run(path, opts, log=print):
     t1 = first + int(opts.end * 1e9) if opts.end else last
     t1 = min(max(t1, t0 + 1), last)
     ctx = Context(t0, t1, opts, read_meta(path), trace.buffer_stats())
+    ctx.event_system = trace.event_systems()
 
     only = set(opts.modules.split(",")) if opts.modules else None
     active = [cls(ctx) for cls in sorted(REGISTRY, key=lambda c: c.order)
@@ -35,10 +36,17 @@ def run(path, opts, log=print):
     cpus = ctx.cpus
     comm = ctx.comm
     any_event = events.any_event
+    raw = ctx.raw.add if ctx.raw else None
     for ev in trace.events():
         if ev.ts < t0 or ev.ts > t1:
             continue
         n += 1
+        if raw:
+            if ev.name == "print":
+                i = ev.rest.find("buf=")      # drop the "ip=tracing_mark_write (0x...)" prefix
+                raw(ev, ev.rest[i + 4:] if i >= 0 else ev.rest)
+            else:
+                raw(ev)
         cpus.add(ev.cpu)
         if ev.pid and ev.comm != "<...>":
             comm[ev.pid] = ev.comm
@@ -91,6 +99,8 @@ def _marker(ctx, ev, marks, events, umarks=()):
     if not text.startswith("sysperf "):
         events.any_event(ev, True)
         events.user_marker(ev, text)
+        if len(ctx.user_marks) < 2000:
+            ctx.user_marks.append([(ev.ts - ctx.t0) // 1000, text.strip()[:120]])
         for h in umarks:
             h(ev, text.strip())
         return

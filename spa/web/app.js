@@ -532,51 +532,267 @@
     const tasks = wd.tasks;                       // idx -> [pid, comm]
     const topIdx = new Map(wd.top.map((n, i) => [n, i]));
     const taskColorIdx = tasks.map((t) => topIdx.has(t[1]) ? topIdx.get(t[1]) : -1);
+    const overlays = wd.overlays || [];
+    const markers = wd.markers || [];             // [us, text] user trace_marker lines
+    const policyOf = (label) => { const m = /\(p(\d+)\)/.exec(label); return m ? m[1] : ""; };
     const lanes = [];
     for (const l of wd.lanes) {
-      lanes.push({ kind: "cpu", label: l.label, s: l.slices });
-      for (const o of wd.overlays || []) {
+      lanes.push({ kind: "cpu", label: l.label, cpu: l.cpu, s: l.slices, policy: policyOf(l.label) });
+      for (const o of overlays) {
         const s = o.lanes[String(l.cpu)];
-        if (s && s.length) lanes.push({ kind: "ov", label: o.name, s, labels: o.labels });
+        if (s && s.length) lanes.push({ kind: "ov", label: o.name, cpu: l.cpu, s, labels: o.labels });
       }
     }
     const END = wd.end_us;
-    let v0 = 0, v1 = END, hl = "", mark = null;   // mark: [us, us] band from a jump
-    const LW = 96, AX = 24, CH = 18, OH = 5, GAP = 5;
+    let v0 = 0, v1 = END, mark = null;            // mark: [us, us] band from a jump or a picked event
+    // what is highlighted: null | {kind: "pid", pid} | {kind: "comm", name} | {kind: "other"}
+    //                      | {kind: "ov", name} | {kind: "text", q}
+    let sel = null, hover = null;                 // hover: {lane, i} slice under the pointer
+    let hoverTick = -1;                           // event index of the tick under the pointer
+    let tickNote = "";                            // status note when the view has too many ticks
+    const MAX_TICKS = 4000;
+    const LW = 112, AX = 34, CH = 20, OH = 7, GROUP_GAP = 10, MM = 34;
+    const shortName = (n) => n.split(/[\/ ]/)[0];      // "irq/softirq" -> "irq", "kms commit" -> "kms"
     const rangeTxt = el("span", { class: "range" });
-    const search = el("input", { type: "search", placeholder: "高亮：名称或 PID", oninput: (e) => { hl = e.target.value.trim().toLowerCase(); draw(); } });
-    const zoom = (f) => { const m = (v0 + v1) / 2, h = (v1 - v0) * f / 2; setView(m - h, m + h); };
+    const selTxt = el("span", { class: "sel" });
+    const search = el("input", { type: "search", placeholder: "高亮：名称或 PID", oninput: (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      select(q ? { kind: "text", q } : null, true);
+    } });
+    const zoom = (f, at) => {
+      const m = at == null ? (v0 + v1) / 2 : at;
+      setView(m - (m - v0) * f, m + (v1 - m) * f);
+    };
+    const pan = (f) => { const d = (v1 - v0) * f; setView(v0 + d, v1 + d); };
     c.append(el("div", { class: "tl-bar" },
-      el("button", { text: "+", onclick: () => zoom(0.5) }), el("button", { text: "−", onclick: () => zoom(2) }),
-      el("button", { text: "复位", onclick: () => { mark = null; setView(0, END); } }), search, rangeTxt));
-    const ovNames = (wd.overlays || []).map((o) => o.name + "（细条）");
-    c.append(legend(wd.top.concat(["其它"], ovNames), "rect",
-      wd.top.map((_, i) => seriesColor(i)).concat([cssv("--other")], ovNames.map(() => cssv("--text-muted")))));
+      el("button", { text: "+", title: "放大（W）", onclick: () => zoom(0.5) }),
+      el("button", { text: "−", title: "缩小（S）", onclick: () => zoom(2) }),
+      el("button", { text: "复位", title: "整个采集（0）", onclick: () => { mark = null; setView(0, END); } }),
+      search, el("button", { text: "清除高亮", onclick: () => select(null) }), selTxt));
+
+    // clickable legend: one button per top name, "其它" and every overlay row
+    const legendItems = wd.top.map((n, i) => ({ label: n, color: () => seriesColor(i), sel: { kind: "comm", name: n } }))
+      .concat([{ label: "其它", color: () => cssv("--other"), sel: { kind: "other" } }],
+              overlays.map((o) => ({ label: o.name + "（细条）", color: () => cssv("--text-muted"), sel: { kind: "ov", name: o.name } })));
+    const lg = el("div", { class: "legend tl-legend" });
+    const legendBtns = legendItems.map((it) => {
+      const b = el("button", { class: "lg-btn", type: "button", title: "点击高亮，再点取消" },
+        el("i", { class: "rect", style: "background:" + it.color() }), it.label);
+      b.addEventListener("click", () => select(sameSel(sel, it.sel) ? null : it.sel));
+      lg.append(b);
+      return b;
+    });
+    c.append(lg);
+
+    // overview strip: CPU busy density over the whole capture + the current view as a box
+    const ovBox = el("div", { class: "chart tl-overview" });
+    const ovCv = el("canvas", { style: "touch-action:none", title: "整个采集：拖动框平移，点击跳转，在框外拖选放大" });
+    ovBox.append(ovCv);
+    c.append(ovBox);
     const box = el("div", { class: "chart" });
-    c.append(box);
-    const cv = el("canvas", { style: "touch-action:none" });
+    const cv = el("canvas", { style: "touch-action:none", tabindex: "0" });
     box.append(cv);
-    let W = 0, H = 0, ys = [];
+    c.append(box);
+    c.append(el("div", { class: "tl-status" }, rangeTxt,
+      el("span", { class: "muted", text: "滚轮 / W S 缩放 · 拖动 / A D 平移 · 0 复位 · 单击切片高亮 PID · 双击切片放大到它，双击空白复位" })));
+
+    // ---- event list (raw trace events of the current view) ----
+    const EV = wd.events;
+    let evList = null;
+    if (EV && EV.ts.length) evList = eventList();
+    else c.append(el("div", { class: "note", text: "没有保存原始事件（sysperf.py analyze --max-events 0）" }));
+
+    function sameSel(a, b) {
+      return !!a && !!b && a.kind === b.kind && a.pid === b.pid && a.name === b.name && a.q === b.q;
+    }
+    function select(s, fromSearch, noReveal) {
+      sel = s;
+      if (!fromSearch) search.value = "";
+      pendingReveal = !!(evList && sel && !fromSearch && !noReveal);
+      legendBtns.forEach((b, i) => {
+        const on = sameSel(sel, legendItems[i].sel);
+        b.classList.toggle("on", on);
+        b.classList.toggle("dim", !!sel && !on);
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      paintLegend();
+      selTxt.textContent = !sel ? "" : sel.kind === "pid" ? "高亮 PID " + sel.pid + "（" + commOfPid(sel.pid) + "）"
+        : sel.kind === "comm" ? "高亮 " + sel.name : sel.kind === "other" ? "高亮 其它"
+        : sel.kind === "ov" ? "高亮 " + sel.name : "高亮 “" + sel.q + "”";
+      draw();
+      if (evList) {
+        evList.refresh();
+        // jump the list to the first related event of the view unless a caller reveals its own
+        if (pendingReveal) { pendingReveal = false; evList.reveal(v0 * 1000, -1, true); }
+      }
+    }
+    let pendingReveal = false;
+    // legend state that depends on the event-type picker: hidden overlay rows, faded task slices
+    function paintLegend() {
+      legendItems.forEach((it, i) => {
+        const b = legendBtns[i];
+        let off = false;
+        if (evList) off = it.sel.kind === "ov" ? !evList.ovOn(it.sel.name) : !evList.schedOn();
+        b.classList.toggle("off", off);
+        b.title = !off ? "点击高亮，再点取消"
+          : it.sel.kind === "ov" ? "已隐藏：「事件类型」里没有勾选它的事件" : "已变淡：「事件类型」里没有勾选 sched_switch";
+      });
+    }
+    const pidComm = new Map(tasks.map((t) => [t[0], t[1]]));
+    function commOfPid(pid) { return pidComm.get(pid) || (EV ? EV.comms[EV.comm[EV.pid.indexOf(pid)]] : "") || "?"; }
+    function taskMatch(idx) {
+      if (!sel) return true;
+      const t = tasks[idx];
+      switch (sel.kind) {
+        case "pid": return t[0] === sel.pid;
+        case "comm": return t[1] === sel.name;
+        case "other": return taskColorIdx[idx] < 0;
+        case "text": return String(t[0]) === sel.q || t[1].toLowerCase().includes(sel.q);
+        default: return false;
+      }
+    }
+
     function setView(a, b) {
-      const span = Math.max(b - a, 20);
+      const span = Math.min(Math.max(b - a, 20), END);
       a = Math.max(0, Math.min(a, END - span)); b = Math.min(END, a + span);
       v0 = a; v1 = b; draw();
+      if (evList) evList.refresh();
     }
-    function match(idx) {
-      if (!hl) return true;
-      const t = tasks[idx];
-      return String(t[0]) === hl || t[1].toLowerCase().includes(hl);
+    // focus the view on [a, b] us with some context around it
+    function focus(a, b, minSpan) {
+      const span = Math.max((b - a) * 3, minSpan || 0, 20);
+      const m = (a + b) / 2;
+      setView(m - span / 2, m + span / 2);
     }
     function first(s, t) {           // first slice index whose end >= t
       let lo = 0, hi = s.length / 3;
       while (lo < hi) { const m = (lo + hi) >> 1; if (s[m * 3] + s[m * 3 + 1] < t) lo = m + 1; else hi = m; }
       return lo;
     }
+    // black or white text on a fill, whichever reads better
+    const inkCache = new Map();
+    function inkOn(fill) {
+      let v = inkCache.get(fill);
+      if (v) return v;
+      const ctx = document.createElement("canvas").getContext("2d");
+      ctx.fillStyle = fill; ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+      const lum = (x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+      const L = 0.2126 * lum(r) + 0.7152 * lum(g) + 0.0722 * lum(b);
+      v = (L + 0.05) / 0.05 >= 1.05 / (L + 0.05) ? "#0b0b0b" : "#ffffff";
+      inkCache.set(fill, v);
+      return v;
+    }
+    // a time (s) with enough decimals to tell apart points in a view of `span` seconds
+    function fmtAt(t, span) {
+      const dec = Math.min(Math.max(Math.ceil(-Math.log10(Math.max(span, 1e-9))) + 3, 3), 6);   // slices are us
+      return t.toFixed(dec) + " s";
+    }
+    function fmtSpanPx(us) {
+      return us >= 1e6 ? (us / 1e6).toFixed(2) + " s" : us >= 1e3 ? (us / 1e3).toFixed(2) + " ms" : us >= 1 ? us.toFixed(1) + " us" : (us * 1e3).toFixed(0) + " ns";
+    }
+    function layout() {
+      ys = []; let y = AX, prevPolicy = null;
+      lanes.forEach((l) => {
+        if (l.kind === "ov" && evList && !evList.ovOn(l.label)) { ys.push(-1e6); return; }   // hidden row
+        if (l.kind === "cpu") {
+          if (prevPolicy !== null && l.policy !== prevPolicy) y += GROUP_GAP;
+          prevPolicy = l.policy;
+          ys.push(y); y += CH + 1;
+        } else { ys.push(y); y += OH + 3; }
+      });
+      H = y + 6;
+    }
+
+    // ---- overview strip ----
+    let density = null;               // busy fraction per bin over the whole capture
+    function buildDensity(n) {
+      const d = new Float64Array(n), w = END / n;
+      let ncpu = 0;
+      for (const l of lanes) {
+        if (l.kind !== "cpu") continue;
+        ncpu++;
+        const s = l.s;
+        for (let i = 0; i < s.length; i += 3) {
+          let a = s[i], b = s[i] + s[i + 1];
+          let k = Math.floor(a / w);
+          while (a < b && k < n) {
+            const e = Math.min(b, (k + 1) * w);
+            d[k] += e - a; a = e; k++;
+          }
+        }
+      }
+      let mx = 0;
+      for (let k = 0; k < n; k++) { d[k] /= w * Math.max(ncpu, 1); if (d[k] > mx) mx = d[k]; }
+      // relative to the busiest moment: a mostly idle system would otherwise be a flat line
+      for (let k = 0; k < n; k++) d[k] = mx > 0 ? d[k] / mx : 0;
+      return d;
+    }
+    function drawOverview() {
+      const OW = Math.max(ovBox.clientWidth, 400);
+      const dpr = devicePixelRatio || 1;
+      ovCv.width = OW * dpr; ovCv.height = MM * dpr; ovCv.style.width = OW + "px"; ovCv.style.height = MM + "px";
+      const g = ovCv.getContext("2d");
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, OW, MM);
+      const iw = OW - LW, n = Math.max(Math.floor(iw), 1);
+      if (!density || density.length !== n) density = buildDensity(n);
+      g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle"; g.textAlign = "left";
+      g.fillStyle = cssv("--text-muted");
+      g.fillText("全局 CPU 忙碌", 0, MM / 2 - 6);
+      g.font = "9px system-ui, sans-serif";
+      g.fillText("（相对最高时刻）", 0, MM / 2 + 7);
+      g.font = "11px system-ui, sans-serif";
+      g.fillStyle = cssv("--grid");
+      g.fillRect(LW, MM - 1, iw, 1);
+      g.fillStyle = cssv("--seq-300");
+      for (let k = 0; k < n; k++) {
+        const h = Math.min(density[k], 1) * (MM - 6);
+        if (h > 0.3) g.fillRect(LW + k, MM - 1 - h, 1, h);
+      }
+      g.fillStyle = cssv("--text-secondary");
+      for (const m of markers) g.fillRect(Math.round(LW + m[0] / END * iw), 0, 1, 5);
+      const tk = evList && evList.ticks();
+      if (tk) {
+        g.fillStyle = cssv("--text-primary");
+        let lastPx = -1;
+        for (let k = 0; k < tk.length; k++) {
+          const px = Math.round(LW + evList.ts(tk[k]) / 1000 / END * iw);
+          if (px === lastPx) continue;
+          lastPx = px;
+          g.fillRect(px, 6, 1, 8);
+        }
+      }
+      const a = LW + v0 / END * iw, b = LW + v1 / END * iw;
+      g.fillStyle = cssv("--hover");
+      g.fillRect(a, 0, Math.max(b - a, 2), MM);
+      g.strokeStyle = cssv("--text-secondary"); g.lineWidth = 1;
+      g.strokeRect(Math.round(a) + 0.5, 0.5, Math.max(Math.round(b - a), 2) - 1, MM - 1);
+    }
+    let ovDrag = null;
+    const ovT = (e) => { const r = ovCv.getBoundingClientRect(); return Math.min(Math.max((e.clientX - r.left - LW) / (r.width - LW), 0), 1) * END; };
+    ovCv.addEventListener("pointerdown", (e) => {
+      const t = ovT(e);
+      ovCv.setPointerCapture(e.pointerId);
+      ovDrag = t >= v0 && t <= v1 ? { mode: "move", t, a: v0, b: v1 } : { mode: "brush", t, x: e.clientX };
+    });
+    ovCv.addEventListener("pointermove", (e) => {
+      if (!ovDrag) return;
+      const t = ovT(e);
+      if (ovDrag.mode === "move") setView(ovDrag.a + t - ovDrag.t, ovDrag.b + t - ovDrag.t);
+      else if (Math.abs(e.clientX - ovDrag.x) > 3) setView(Math.min(t, ovDrag.t), Math.max(t, ovDrag.t));
+    });
+    ovCv.addEventListener("pointerup", (e) => {
+      const d = ovDrag; ovDrag = null;
+      if (d && d.mode === "brush" && Math.abs(e.clientX - d.x) <= 3) {     // click: centre the view there
+        const h = (v1 - v0) / 2; setView(d.t - h, d.t + h);
+      }
+    });
+
+    // ---- main canvas ----
     function draw() {
       W = Math.max(box.clientWidth, 400);
-      ys = []; let y = AX;
-      for (const l of lanes) { ys.push(y); y += (l.kind === "cpu" ? CH : OH) + (l.kind === "cpu" ? 1 : GAP); }
-      H = y + 4;
+      layout();
       const dpr = devicePixelRatio || 1;
       cv.width = W * dpr; cv.height = H * dpr; cv.style.width = W + "px"; cv.style.height = H + "px";
       const g = cv.getContext("2d");
@@ -585,101 +801,322 @@
       const iw = W - LW, sc = iw / (v1 - v0);
       g.font = "11px system-ui, sans-serif";
       g.textBaseline = "middle";
-      g.strokeStyle = cssv("--grid");
-      g.fillStyle = cssv("--text-muted");
-      const tn = Math.max(2, Math.floor(iw / 120)), ts = tickStep(v0 / 1e6, v1 / 1e6, tn);
+
+      // lane bands, cluster separators and labels
+      const band = cssv("--hover"), grid = cssv("--grid");
+      lanes.forEach((l, li) => {
+        const y0 = ys[li];
+        if (l.kind !== "cpu") return;
+        if (l.cpu % 2 === 0) { g.fillStyle = band; g.fillRect(LW, y0 - 1, iw, CH + 2); }
+        if (li > 0 && l.policy !== lanes.slice(0, li).reverse().find((x) => x.kind === "cpu").policy) {
+          g.fillStyle = grid; g.fillRect(0, y0 - GROUP_GAP / 2 - 1, W, 1);
+        }
+      });
+
+      // time axis: major ticks with labels, minor ticks between
+      const tn = Math.max(2, Math.floor(iw / 130)), ts = tickStep(v0 / 1e6, v1 / 1e6, tn);
+      g.fillStyle = grid;
+      g.fillRect(LW, AX - 6, iw, 1);
+      const minor = ts / 5;
+      for (let t = Math.ceil(v0 / 1e6 / minor) * minor; t <= v1 / 1e6; t += minor) {
+        const x = Math.round(LW + (t * 1e6 - v0) * sc);
+        g.fillRect(x, AX - 9, 1, 3);
+      }
       for (const t of niceTicks(v0 / 1e6, v1 / 1e6, tn)) {
         const x = LW + (t * 1e6 - v0) * sc;
         if (x < LW || x > W) continue;
-        axisLabel(g, fmtTick(t, ts), x, 10, LW, W);
-        g.beginPath(); g.moveTo(Math.round(x) + 0.5, AX - 4); g.lineTo(Math.round(x) + 0.5, H); g.stroke();
+        g.fillStyle = cssv("--text-muted");
+        axisLabel(g, fmtTick(t, ts), x, AX - 18, LW, W);
+        g.fillStyle = grid;
+        g.fillRect(Math.round(x), AX - 12, 1, H - AX + 12);
       }
+
       if (mark) {
         const a = LW + (mark[0] - v0) * sc, b = LW + (mark[1] - v0) * sc;
-        g.fillStyle = cssv("--hover");
-        g.fillRect(Math.max(a, LW), AX - 4, Math.max(b - a, 2), H);
-        g.fillStyle = cssv("--axis");
-        g.fillRect(Math.max(a, LW), AX - 4, 1, H);
-        if (b - a > 2) g.fillRect(b, AX - 4, 1, H);
+        if (b >= LW && a <= W) {
+          g.fillStyle = cssv("--hl");
+          g.fillRect(Math.max(a, LW), AX - 6, Math.max(b - a, 2), H);
+          g.fillStyle = cssv("--series-1");
+          g.fillRect(Math.max(a, LW), AX - 6, 1.5, H);
+          if (b - a > 2) g.fillRect(b, AX - 6, 1.5, H);
+        }
       }
+
       const colors = wd.top.map((_, i) => seriesColor(i));
-      const other = cssv("--other"), faded = cssv("--grid"), irq = cssv("--text-muted");
+      const other = cssv("--other"), faded = cssv("--grid"), ovc = cssv("--text-muted"), ovOn = cssv("--text-primary");
+      const otherOn = cssv("--text-secondary");
+      const slicesOn = !evList || evList.schedOn();
       lanes.forEach((l, li) => {
         const y0 = ys[li], h = l.kind === "cpu" ? CH : OH;
+        if (y0 < 0) return;
         g.textAlign = "left";
-        g.fillStyle = l.kind === "cpu" ? cssv("--text-secondary") : cssv("--text-muted");
-        if (l.kind === "cpu") g.fillText(l.label, 0, y0 + h / 2);
+        if (l.kind === "cpu") {
+          const m = /^(cpu\d+)\s*(.*)$/.exec(l.label);
+          g.fillStyle = cssv("--text-primary");
+          g.fillText(m ? m[1] : l.label, 4, y0 + h / 2);
+          if (m && m[2]) { g.fillStyle = cssv("--text-muted"); g.fillText(m[2], 48, y0 + h / 2); }
+        } else {
+          g.fillStyle = cssv("--text-muted");
+          g.font = "9px system-ui, sans-serif";
+          g.textAlign = "right";
+          g.fillText(shortName(l.label), LW - 6, y0 + h / 2);
+          g.font = "11px system-ui, sans-serif";
+          g.textAlign = "left";
+        }
+        const ovState = l.kind === "ov" ? (!sel ? ovc : sel.kind === "ov" && sel.name === l.label ? ovOn : faded) : null;
         const s = l.s;
-        let lastPx = -1;
+        let lastPx = -1, lastHit = false;
         for (let i = first(s, v0); i < s.length / 3; i++) {
           const st = s[i * 3], du = s[i * 3 + 1], idx = s[i * 3 + 2];
           if (st > v1) break;
           const x = LW + Math.max(st - v0, 0) * sc;
           const w = (Math.min(st + du, v1) - Math.max(st, v0)) * sc;
-          if (w < 1 && Math.floor(x) === lastPx) continue;
-          lastPx = Math.floor(x);
+          let hit = true, fill;
           if (l.kind === "cpu") {
+            hit = slicesOn && taskMatch(idx);
+            // several slices in one pixel column: draw once, but let a highlighted one win
+            if (w < 1 && Math.floor(x) === lastPx && (lastHit || !hit)) continue;
             const ci = taskColorIdx[idx];
-            g.fillStyle = !match(idx) ? faded : ci >= 0 ? colors[ci] : other;
-          } else g.fillStyle = irq;
-          g.fillRect(x, y0, Math.max(w, 1), h);
-          if (l.kind === "cpu" && w > 46) {
-            g.fillStyle = "#0b0b0b";
+            // a highlighted "other" task would be grey on grey: give it the strong ink
+            fill = !hit ? faded : ci >= 0 ? colors[ci] : sel ? otherOn : other;
+          } else {
+            if (w < 1 && Math.floor(x) === lastPx) continue;
+            fill = ovState;
+          }
+          lastPx = Math.floor(x);
+          lastHit = hit;
+          g.fillStyle = fill;
+          // highlighted slices stay visible (2 px) even when zoomed far out
+          const ww = Math.max(w, sel && hit && l.kind === "cpu" ? 2 : 1);
+          g.fillRect(x, y0, ww, h);
+          if (l.kind === "cpu" && w > 36 && hit) {
+            const t = tasks[idx];
+            const label = w > 90 ? t[1] + " " + t[0] : t[1];
+            g.fillStyle = inkOn(fill);
             g.save(); g.beginPath(); g.rect(x + 2, y0, w - 4, h); g.clip();
-            g.fillText(tasks[idx][1], x + 3, y0 + h / 2 + 0.5);
+            g.fillText(label, x + 4, y0 + h / 2 + 0.5);
             g.restore();
           }
         }
       });
-      rangeTxt.textContent = fmtTime(v0 / 1e6) + " – " + fmtTime(v1 / 1e6) + "（跨度 " + fmtTime((v1 - v0) / 1e6) + "）";
+
+      // events matching the event-list filter, as ticks on their CPU lane
+      const tk = evList && evList.ticks();
+      tickNote = "";
+      if (tk) {
+        const laneY = new Map();
+        lanes.forEach((l, li) => { if (l.kind === "cpu") laneY.set(l.cpu, ys[li]); });
+        const ink = cssv("--text-primary");
+        let lo = 0, hi = tk.length;
+        while (lo < hi) { const m = (lo + hi) >> 1; if (evList.ts(tk[m]) < v0 * 1000) lo = m + 1; else hi = m; }
+        let lo2 = lo, hi2 = tk.length;
+        while (lo2 < hi2) { const m = (lo2 + hi2) >> 1; if (evList.ts(tk[m]) <= v1 * 1000) lo2 = m + 1; else hi2 = m; }
+        tickNote = lo2 - lo > MAX_TICKS
+          ? "；视图内匹配 " + (lo2 - lo).toLocaleString("en-US") + " 个事件，太多不逐个标出，放大后显示刻度" : "";
+        if (tickNote) lo = tk.length;      // skip drawing
+        // collect the tick pixels per lane; a tick closer than 6 px to a neighbour is drawn as a
+        // short mark on top of the lane so dense bursts do not paint the slices underneath black,
+        // isolated ones as full-height lines with a cap
+        const pxs = new Map();
+        for (let k = lo; k < tk.length; k++) {
+          const us = evList.ts(tk[k]) / 1000;
+          if (us > v1) break;
+          const cpu = evList.cpu(tk[k]);
+          if (!laneY.has(cpu)) continue;
+          const px = Math.round(LW + (us - v0) * sc);
+          let arr = pxs.get(cpu);
+          if (!arr) pxs.set(cpu, arr = []);
+          if (!arr.length || arr[arr.length - 1][0] !== px) arr.push([px, tk[k]]);
+        }
+        g.fillStyle = ink;
+        for (const [cpu, arr] of pxs) {
+          const y = laneY.get(cpu);
+          for (let k = 0; k < arr.length; k++) {
+            const px = arr[k][0];
+            const dense = (k > 0 && px - arr[k - 1][0] < 6) || (k + 1 < arr.length && arr[k + 1][0] - px < 6);
+            if (dense) g.fillRect(px, y - 5, 1, 5);
+            else {
+              g.fillRect(px - 1, y - 3, 2, CH + 6);
+              tickCap(g, evList.shapeOf(arr[k][1]), px, y - 5);
+            }
+          }
+        }
+        if (hoverTick >= 0) {
+          const y = laneY.get(evList.cpu(hoverTick)), px = Math.round(LW + (evList.ts(hoverTick) / 1000 - v0) * sc);
+          if (y !== undefined) { g.strokeStyle = cssv("--series-1"); g.lineWidth = 2; g.strokeRect(px - 4, y - 7, 8, CH + 10); }
+        }
+      }
+
+      // hovered slice outline
+      if (hover) {
+        const li = lanes.indexOf(hover.lane);
+        const s = hover.lane.s, st = s[hover.i * 3], du = s[hover.i * 3 + 1];
+        const x = LW + Math.max(st - v0, 0) * sc, w = Math.max((Math.min(st + du, v1) - Math.max(st, v0)) * sc, 2);
+        g.strokeStyle = cssv("--text-primary"); g.lineWidth = 1.5;
+        g.strokeRect(x - 0.75, ys[li] - 0.75, w + 1.5, (hover.lane.kind === "cpu" ? CH : OH) + 1.5);
+      }
+
+      // user trace_marker flags: a line through the lanes, the text where it fits
+      if (markers.length) {
+        const mk = cssv("--text-secondary");
+        let lastEnd = -1;
+        g.font = "10px system-ui, sans-serif";
+        for (const m of markers) {
+          if (m[0] < v0 || m[0] > v1) continue;
+          const x = Math.round(LW + (m[0] - v0) * sc);
+          g.fillStyle = mk;
+          g.globalAlpha = 0.3;
+          g.fillRect(x, AX - 6, 1, H - AX + 6);
+          g.globalAlpha = 1;
+          g.beginPath(); g.moveTo(x, AX - 6); g.lineTo(x + 5, AX - 9); g.lineTo(x, AX - 12); g.fill();
+          const tw = g.measureText(m[1]).width;
+          if (x > lastEnd + 4 && x + 8 + Math.min(tw, 200) < W) {
+            g.fillStyle = cssv("--text-primary");
+            g.save(); g.beginPath(); g.rect(x + 7, AX - 17, 200, 15); g.clip();
+            g.fillText(m[1], x + 7, AX - 9);
+            g.restore();
+            lastEnd = x + 7 + Math.min(tw, 200);
+          }
+        }
+        g.font = "11px system-ui, sans-serif";
+      }
+
+      const sp = (v1 - v0) / 1e6;
+      rangeTxt.textContent = fmtAt(v0 / 1e6, sp) + " – " + fmtAt(v1 / 1e6, sp) + "，跨度 " +
+        fmtTime((v1 - v0) / 1e6) + "，1 px ≈ " + fmtSpanPx((v1 - v0) / iw) + tickNote;
+      drawOverview();
     }
     function pick(e) {
       const r = cv.getBoundingClientRect();
       const px = e.clientX - r.left, py = e.clientY - r.top;
       if (px < LW) return null;
       const t = v0 + (px - LW) / (W - LW) * (v1 - v0);
-      const li = ys.findIndex((y, i) => py >= y && py < y + (lanes[i].kind === "cpu" ? CH : OH) + 1);
+      const li = ys.findIndex((y, i) => py >= y - 1 && py < y + (lanes[i].kind === "cpu" ? CH : OH) + 1);
       if (li < 0) return { t };
-      const s = lanes[li].s, tol = 2 / ((W - LW) / (v1 - v0));
+      const s = lanes[li].s, tol = 3 / ((W - LW) / (v1 - v0));
+      let best = null, bestD = Infinity;
       for (let i = first(s, t - tol); i < s.length / 3; i++) {
         const st = s[i * 3], du = s[i * 3 + 1];
         if (st > t + tol) break;
-        if (st <= t + tol && st + du >= t - tol) return { t, lane: lanes[li], i };
+        const d = t < st ? st - t : t > st + du ? t - st - du : 0;
+        if (d < bestD) { bestD = d; best = i; }
+        if (d === 0) break;
       }
-      return { t, lane: lanes[li] };
+      return best == null ? { t, lane: lanes[li] } : { t, lane: lanes[li], i: best };
+    }
+    // the cap on top of an event tick, one shape per picked event type (see SHAPES)
+    function tickCap(g, shape, x, y) {
+      g.beginPath();
+      if (shape === 0) { g.moveTo(x - 4, y - 2); g.lineTo(x + 4, y - 2); g.lineTo(x, y + 4); }
+      else if (shape === 1) { g.rect(x - 3.5, y - 3, 7, 7); }
+      else if (shape === 2) { g.arc(x, y + 0.5, 3.8, 0, Math.PI * 2); }
+      else if (shape === 3) { g.moveTo(x, y - 4); g.lineTo(x + 4.5, y + 0.5); g.lineTo(x, y + 5); g.lineTo(x - 4.5, y + 0.5); }
+      else { g.moveTo(x - 4, y + 4); g.lineTo(x + 4, y + 4); g.lineTo(x, y - 3); }
+      g.fill();
+    }
+    // event tick under the pointer (within 4 px), -1 if none
+    function tickUnder(e) {
+      if (!evList || !evList.ticks() || tickNote) return -1;
+      const r = cv.getBoundingClientRect();
+      const px = e.clientX - r.left, py = e.clientY - r.top;
+      if (px < LW) return -1;
+      const li = ys.findIndex((y, i) => lanes[i].kind === "cpu" && py >= y - 7 && py < y + CH + 4);
+      if (li < 0) return -1;
+      const usPerPx = (v1 - v0) / (W - LW), t = v0 + (px - LW) * usPerPx;
+      return evList.tickAt(lanes[li].cpu, t, 4 * usPerPx);
     }
     let drag = null;
-    cv.addEventListener("pointerdown", (e) => { drag = { x: e.clientX, v0, v1 }; cv.setPointerCapture(e.pointerId); });
-    cv.addEventListener("pointerup", () => { drag = null; });
+    cv.addEventListener("pointerdown", (e) => { drag = { x: e.clientX, v0, v1, moved: false }; cv.setPointerCapture(e.pointerId); cv.focus({ preventScroll: true }); });
+    cv.addEventListener("pointerup", (e) => {
+      const d = drag;
+      drag = null;
+      if (!d || d.moved) return;
+      // a click (no drag) on an event tick picks that event in the list
+      const ti = tickUnder(e);
+      if (ti >= 0) { evList.pickAndShow(ti); return; }
+      // otherwise select the task of the slice, or the overlay row
+      const p = pick(e);
+      if (!p || p.i == null) return;
+      const s = p.lane.s, st = s[p.i * 3], idx = s[p.i * 3 + 2];
+      const ns = p.lane.kind === "cpu" ? { kind: "pid", pid: tasks[idx][0] } : { kind: "ov", name: p.lane.label };
+      select(sameSel(sel, ns) ? null : ns, false, true);
+      if (sel && evList) evList.reveal(st * 1000, p.lane.cpu);
+    });
+    cv.addEventListener("dblclick", (e) => {
+      hideTip();
+      const p = pick(e);
+      if (p && p.i != null) {
+        const s = p.lane.s, st = s[p.i * 3], du = s[p.i * 3 + 1], idx = s[p.i * 3 + 2];
+        mark = [st, st + du];
+        // the two clicks before the dblclick toggled the highlight on and off: set it for good
+        const ns = p.lane.kind === "cpu" ? { kind: "pid", pid: tasks[idx][0] } : { kind: "ov", name: p.lane.label };
+        if (!sameSel(sel, ns)) select(ns, false, true);
+        focus(st, st + du);
+        if (evList) evList.reveal(st * 1000, p.lane.cpu);
+      } else { mark = null; setView(0, END); }
+    });
     cv.addEventListener("pointermove", (e) => {
       if (drag) {
+        if (Math.abs(e.clientX - drag.x) > 3) drag.moved = true;
+        if (!drag.moved) return;
         const dt = (e.clientX - drag.x) / (W - LW) * (drag.v1 - drag.v0);
         setView(drag.v0 - dt, drag.v1 - dt);
         hideTip();
         return;
       }
+      const ti = tickUnder(e);
+      if (ti !== hoverTick) { hoverTick = ti; draw(); }
+      if (ti >= 0) {
+        const d = evList.describe(ti);
+        cv.style.cursor = "pointer";
+        if (hover) { hover = null; draw(); }
+        showTip(e, d.name, [{ value: fmtAt(d.t, (v1 - v0) / 1e6), label: "cpu" + d.cpu + " · " + d.who },
+          { value: "", label: d.text.length > 110 ? d.text.slice(0, 110) + "…" : d.text },
+          { value: "", label: "单击在列表中定位" }]);
+        return;
+      }
       const p = pick(e);
-      if (!p || p.i == null) return hideTip();
+      const nh = p && p.i != null ? { lane: p.lane, i: p.i } : null;
+      if ((nh && hover && nh.lane === hover.lane && nh.i === hover.i) || (!nh && !hover)) { /* unchanged */ }
+      else { hover = nh; draw(); }
+      if (!nh) { cv.style.cursor = "grab"; return hideTip(); }
+      cv.style.cursor = "pointer";
       const s = p.lane.s, st = s[p.i * 3] / 1e6, du = s[p.i * 3 + 1] / 1e6, idx = s[p.i * 3 + 2];
       if (p.lane.kind === "cpu") {
         const t = tasks[idx];
         showTip(e, p.lane.label, [{ value: t[1] + "-" + t[0], label: "" },
-          { value: fmtTime(du), label: "运行时长" }, { value: fmtTime(st), label: "开始" }]);
+          { value: fmtTime(du), label: "运行时长" },
+          { value: fmtAt(st, Math.max(du, 1e-6)) + " – " + fmtAt(st + du, Math.max(du, 1e-6)), label: "" },
+          { value: "", label: "单击高亮 PID · 双击放大" }]);
       } else {
-        showTip(e, p.lane.label, [{ color: cssv("--text-muted"), value: p.lane.labels[idx], label: "" },
-          { value: fmtTime(du), label: "时长" }, { value: fmtTime(st), label: "开始" }]);
+        showTip(e, p.lane.label + " · " + (wd.lanes.find((x) => x.cpu === p.lane.cpu) || {}).label,
+          [{ color: cssv("--text-muted"), value: p.lane.labels[idx], label: "" },
+           { value: fmtTime(du), label: "时长" }, { value: fmtAt(st, Math.max(du, 1e-6)), label: "开始" }]);
       }
     });
-    cv.addEventListener("pointerleave", hideTip);
+    cv.addEventListener("pointerleave", () => {
+      hideTip();
+      if (hover || hoverTick >= 0) { hover = null; hoverTick = -1; draw(); }
+    });
     cv.addEventListener("wheel", (e) => {
       e.preventDefault();
       const r = cv.getBoundingClientRect();
       const f = Math.min(Math.max((e.clientX - r.left - LW) / (W - LW), 0), 1);
       const t = v0 + f * (v1 - v0);
-      const k = Math.pow(1.0015, e.deltaY);
-      setView(t - (t - v0) * k, t + (v1 - t) * k);
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { pan((e.deltaX || e.deltaY) / 800); return; }
+      zoom(Math.pow(1.0015, e.deltaY), t);
     }, { passive: false });
-    cv.addEventListener("dblclick", () => setView(0, END));
+    cv.addEventListener("keydown", (e) => {
+      const k = e.key.toLowerCase();
+      if (k === "w" || k === "=" || k === "+") zoom(0.7);
+      else if (k === "s" || k === "-") zoom(1 / 0.7);
+      else if (k === "a" || k === "arrowleft") pan(-0.2);
+      else if (k === "d" || k === "arrowright") pan(0.2);
+      else if (k === "0") { mark = null; setView(0, END); }
+      else if (k === "escape") select(null);
+      else return;
+      e.preventDefault();
+    });
     const onZoom = (e) => {
       if (!cv.isConnected) return;
       const m = e.detail.mark;
@@ -687,8 +1124,331 @@
       setView(e.detail.t0 * 1e6, e.detail.t1 * 1e6);
     };
     addEventListener("sysperf-zoom", onZoom);
-    redraws.add(draw);
-    requestAnimationFrame(() => { draw(); applyPendingZoom(); });
+    let W = 0, H = 0, ys = [];
+
+    // Virtual-scrolled list of the raw events inside [v0, v1]. Rows related to the highlight
+    // are tinted; "只显示高亮相关" filters to them. Click a row: highlight its PID;
+    // double-click: also focus the timeline around the event.
+    function eventList() {
+      const N = EV.ts.length, RH = 20, VIEW_H = 320;
+      const ovRe = new Map(overlays.map((o) => [o.name, o.events ? new RegExp(o.events) : null]));
+      const topSet = new Set(wd.top);
+      let rows = new Int32Array(0), cur = -1, filter = "", onlySel = false, keepCur = false;
+      let showOnTl = true;
+      // picked event types (indices into EV.names), in the order they were picked; all by default
+      const picked = new Set();
+      // events passing the filters over the whole capture (null: no filter is set)
+      let matches = null, matchSig = "";
+      const count = el("span", { class: "muted" });
+      const only = el("input", { type: "checkbox", onchange: (e) => { onlySel = e.target.checked; refresh(); } });
+      let ftimer = 0;
+      const ftxt = el("input", { type: "search", placeholder: "过滤事件名 / 字段…", oninput: (e) => {
+        clearTimeout(ftimer);
+        ftimer = setTimeout(() => { filter = e.target.value.trim().toLowerCase(); refresh(); }, 150);
+      } });
+      const nameCount = new Array(EV.names.length).fill(0);
+      for (let i = 0; i < N; i++) nameCount[EV.name[i]]++;
+      EV.names.map((_, i) => i).sort((a, b) => nameCount[b] - nameCount[a]).forEach((i) => picked.add(i));
+      const isAll = () => picked.size === EV.names.length;
+      // which timeline content still has its source events picked
+      const schedIdx = EV.names.indexOf("sched_switch");
+      function schedOn() { return schedIdx < 0 || picked.has(schedIdx); }
+      function ovOn(name) {
+        const re = ovRe.get(name);
+        if (!re) return true;
+        for (const i of picked) if (re.test(EV.names[i])) return true;
+        return false;
+      }
+      const typePicker = buildTypePicker();
+      const shapeLegend = el("div", { class: "ev-shapes" });
+      const tlOn = el("input", { type: "checkbox", checked: "", onchange: (e) => { showOnTl = e.target.checked; draw(); } });
+      const head = el("div", { class: "ev-row ev-head" }, ...["时间 s", "CPU", "任务", "事件", "字段"].map((t) => el("span", { text: t })));
+      const inner = el("div", { class: "ev-inner" });
+      const scroller = el("div", { class: "ev-scroll", style: "height:" + VIEW_H + "px" }, inner);
+      c.append(el("div", { class: "ev-bar" }, el("h3", { text: "记录的事件（当前视图）" }), typePicker.root, ftxt,
+        el("label", { class: "ev-only" }, only, "只显示高亮相关"),
+        el("label", { class: "ev-only", title: "设了过滤条件时，把匹配的事件画成时间线上的刻度" }, tlOn, "在时间线上标出"), count,
+        el("span", { class: "muted", text: "单击：高亮 PID · 双击：时间线聚焦到这个事件" })),
+        shapeLegend,
+        el("div", { class: "ev-table" }, head, scroller));
+
+      // Multi-select of event types grouped by trace system (sched, irq, kprobes, ...): a whole
+      // group, some events of a group, or events from several groups.
+      function buildTypePicker() {
+        const systems = EV.systems || EV.names.map(() => "other");
+        const groups = new Map();
+        EV.names.forEach((n, i) => {
+          const g = systems[i] || "other";
+          if (!groups.has(g)) groups.set(g, []);
+          groups.get(g).push(i);
+        });
+        const glist = [...groups.entries()].map(([g, ids]) => ({
+          name: g, ids: ids.sort((a, b) => nameCount[b] - nameCount[a]),
+          total: ids.reduce((t, i) => t + nameCount[i], 0), open: false }))
+          .sort((a, b) => b.total - a.total);
+        const btn = el("button", { class: "ev-type-btn", type: "button" });
+        const pop = el("div", { class: "ev-pop" });
+        pop.hidden = true;
+        const q = el("input", { type: "search", placeholder: "搜索事件类型…", oninput: () => paintTree() });
+        const tree = el("div", { class: "ev-tree" });
+        pop.append(el("div", { class: "ev-pop-bar" }, q,
+          el("button", { type: "button", text: "全选", onclick: () => {
+            picked.clear();
+            EV.names.map((_, i) => i).sort((a, b) => nameCount[b] - nameCount[a]).forEach((i) => picked.add(i));
+            changed();
+          } }),
+          el("button", { type: "button", text: "清空", onclick: () => { picked.clear(); changed(); } }),
+          el("button", { type: "button", text: "完成", onclick: () => close() })), tree);
+        const root = el("div", { class: "ev-type" }, btn, pop);
+        btn.addEventListener("click", () => { pop.hidden ? open() : close(); });
+        function open() { pop.hidden = false; paintTree(); q.focus(); setTimeout(() => document.addEventListener("pointerdown", outside), 0); }
+        function close() { pop.hidden = true; document.removeEventListener("pointerdown", outside); }
+        function outside(e) { if (!root.contains(e.target)) close(); }
+        pop.addEventListener("keydown", (e) => { if (e.key === "Escape") { close(); btn.focus(); } });
+        function changed() { paintTree(); paintBtn(); paintShapes(); refresh(); draw(); paintLegend(); }
+        function paintBtn() {
+          const total = EV.names.length;
+          if (isAll()) { btn.textContent = "事件类型：全部（" + total + " 种） ▾"; return; }
+          if (!picked.size) { btn.textContent = "事件类型：未选择 ▾"; return; }
+          // mostly picked: name what was taken out, a whole group counting as one item
+          if (picked.size * 2 >= total) {
+            const offParts = [];
+            for (const g of glist) {
+              const off = g.ids.filter((i) => !picked.has(i));
+              if (!off.length) continue;
+              if (off.length === g.ids.length && g.ids.length > 1) offParts.push(g.name + "（整组）");
+              else off.forEach((i) => offParts.push(EV.names[i]));
+            }
+            if (offParts.length <= 3) {
+              btn.textContent = "事件类型：除 " + offParts.join("、") + " 外全部 ▾";
+              return;
+            }
+          }
+          const parts = [];
+          for (const g of glist) {
+            const n = g.ids.filter((i) => picked.has(i)).length;
+            if (!n) continue;
+            parts.push(n === g.ids.length ? g.name + "（全部）" : g.ids.length === 1 ? g.name
+              : n === 1 ? EV.names[g.ids.find((i) => picked.has(i))] : g.name + "（" + n + "）");
+          }
+          btn.textContent = "事件类型：" + (parts.length > 3 ? parts.slice(0, 3).join("，") + " 等 " + parts.length + " 组" : parts.join("，")) + " ▾";
+        }
+        function paintTree() {
+          const f = q.value.trim().toLowerCase();
+          const frag = document.createDocumentFragment();
+          for (const g of glist) {
+            const ids = f ? g.ids.filter((i) => EV.names[i].toLowerCase().includes(f) || g.name.toLowerCase().includes(f)) : g.ids;
+            if (!ids.length) continue;
+            const n = g.ids.filter((i) => picked.has(i)).length;
+            const gcb = el("input", { type: "checkbox" });
+            gcb.checked = n === g.ids.length;
+            gcb.indeterminate = n > 0 && n < g.ids.length;
+            gcb.addEventListener("change", () => {
+              if (gcb.checked) g.ids.forEach((i) => picked.add(i)); else g.ids.forEach((i) => picked.delete(i));
+              changed();
+            });
+            const open_ = g.open || !!f;
+            const caret = el("button", { type: "button", class: "ev-caret", text: open_ ? "▾" : "▸",
+              title: open_ ? "收起" : "展开", onclick: () => { g.open = !g.open; paintTree(); } });
+            frag.append(el("div", { class: "ev-grp" }, caret, el("label", null, gcb,
+              el("b", { text: g.name }), el("span", { class: "muted", text: " " + g.ids.length + " 种 · " + g.total.toLocaleString("en-US") + " 条" + (n ? " · 已选 " + n : "") }))));
+            if (!open_) continue;
+            for (const i of ids) {
+              const cb = el("input", { type: "checkbox" });
+              cb.checked = picked.has(i);
+              cb.addEventListener("change", () => { cb.checked ? picked.add(i) : picked.delete(i); changed(); });
+              frag.append(el("label", { class: "ev-item" }, cb, el("span", { text: EV.names[i] }),
+                el("span", { class: "muted", text: nameCount[i].toLocaleString("en-US") })));
+            }
+          }
+          tree.replaceChildren(frag);
+        }
+        paintBtn();
+        return { root };
+      }
+      // tick cap shape per picked type (pick order), shown in the legend above the list
+      const SHAPES = ["▼", "■", "●", "◆", "▲"];
+      function shapeOf(i) {
+        if (isAll()) return 0;
+        let k = 0;
+        for (const n of picked) { if (n === EV.name[i]) return k % SHAPES.length; k++; }
+        return 0;
+      }
+      function paintShapes() {
+        shapeLegend.replaceChildren();
+        if (isAll() || picked.size < 2 || picked.size > 12) return;
+        let k = 0;
+        for (const n of picked) {
+          if (k === 12) { shapeLegend.append(el("span", { class: "muted", text: "… 共 " + picked.size + " 种" })); break; }
+          shapeLegend.append(el("span", null, el("b", { text: SHAPES[k % SHAPES.length] }), " " + EV.names[n]));
+          k++;
+        }
+        if (picked.size > SHAPES.length) shapeLegend.append(el("span", { class: "muted", text: "（超过 " + SHAPES.length + " 种时形状循环使用，悬停刻度看事件名）" }));
+      }
+      if (EV.dropped) c.append(el("div", { class: "note", text: "只保存了前 " + N + " 条事件，后面 " + EV.dropped + " 条没有保存（--max-events 可调；或用 --start/--end 缩小分析窗口）" }));
+
+      const lowerText = EV.text.map((t) => t.toLowerCase());
+      function lowerBound(t) { let lo = 0, hi = N; while (lo < hi) { const m = (lo + hi) >> 1; if (EV.ts[m] < t) lo = m + 1; else hi = m; } return lo; }
+      function related(i) {
+        if (!sel) return false;
+        const name = EV.names[EV.name[i]], comm = EV.comms[EV.comm[i]];
+        switch (sel.kind) {
+          case "pid": return EV.pid[i] === sel.pid || pidRe.test(EV.text[i]);
+          case "comm": return comm === sel.name || commRe.test(EV.text[i]);
+          case "other": return EV.pid[i] !== 0 && !topSet.has(comm);
+          case "ov": { const re = ovRe.get(sel.name); return !!re && re.test(name); }
+          case "text": return String(EV.pid[i]) === sel.q || comm.toLowerCase().includes(sel.q);
+        }
+        return false;
+      }
+      let pidRe = /$^/, commRe = /$^/;
+      function passes(i) {
+        if (!picked.has(EV.name[i])) return false;
+        if (filter && !lowerText[i].includes(filter) && !EV.names[EV.name[i]].includes(filter)) return false;
+        if (onlySel && sel && !related(i)) return false;
+        return true;
+      }
+      const selKey = () => sel ? [sel.kind, sel.pid, sel.name, sel.q].join("|") : "";
+      // recompute the whole-capture match set when a filter or (with 只显示高亮相关) the highlight changes
+      function updateMatches() {
+        const active = !isAll() || !!filter || (onlySel && !!sel);
+        const sig = active ? [[...picked].join(","), filter, onlySel, onlySel ? selKey() : ""].join("\u0001") : "";
+        if (sig === matchSig) return false;
+        matchSig = sig;
+        if (!active) { matches = null; return true; }
+        const out = [];
+        for (let i = 0; i < N; i++) if (passes(i)) out.push(i);
+        matches = Int32Array.from(out);
+        return true;
+      }
+      function mLower(t) {       // first index into matches with ts >= t (ns)
+        let lo = 0, hi = matches.length;
+        while (lo < hi) { const m = (lo + hi) >> 1; if (EV.ts[matches[m]] < t) lo = m + 1; else hi = m; }
+        return lo;
+      }
+      function refresh() {
+        if (sel && sel.kind === "pid") pidRe = new RegExp("(^|\\s)\\w*pid=" + sel.pid + "(\\s|$)");
+        if (sel && sel.kind === "comm") commRe = new RegExp("(^|\\s)\\w*comm=" + sel.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(\\s|$)");
+        const changed = updateMatches();
+        const a = lowerBound(v0 * 1000), b = lowerBound(v1 * 1000 + 1);
+        if (matches) {
+          const ma = mLower(v0 * 1000), mb = mLower(v1 * 1000 + 1);
+          rows = matches.subarray(ma, mb);
+          // keep the picked row visible even when the filter would drop it
+          if (cur >= a && cur < b && !passes(cur)) {
+            const out = Array.from(rows);
+            let k = 0; while (k < out.length && out[k] < cur) k++;
+            out.splice(k, 0, cur);
+            rows = Int32Array.from(out);
+          }
+        } else {
+          rows = new Int32Array(b - a);
+          for (let i = a; i < b; i++) rows[i - a] = i;
+        }
+        inner.style.height = rows.length * RH + "px";
+        count.textContent = rows.length.toLocaleString("en-US") + " 条（视图内 " + (b - a).toLocaleString("en-US") + " / 共 " + N.toLocaleString("en-US") +
+          (matches ? "，全部匹配 " + matches.length.toLocaleString("en-US") : "") + "）";
+        if (changed) draw();
+        if (keepCur) {
+          keepCur = false;
+          const k = rows.indexOf(cur);
+          if (k >= 0) scroller.scrollTop = Math.max(0, k * RH - VIEW_H / 2 + RH / 2);
+        }
+        paint();
+      }
+      function paint() {
+        const top = scroller.scrollTop;
+        const i0 = Math.max(0, Math.floor(top / RH) - 5), i1 = Math.min(rows.length, Math.ceil((top + VIEW_H) / RH) + 5);
+        const frag = document.createDocumentFragment();
+        for (let k = i0; k < i1; k++) {
+          const i = rows[k];
+          const r = el("div", { class: "ev-row" + (related(i) ? " rel" : "") + (i === cur ? " cur" : ""), style: "top:" + k * RH + "px",
+                                title: "单击高亮 PID，双击聚焦时间线" },
+            el("span", { class: "num", text: (EV.ts[i] / 1e9).toFixed(6) }),
+            el("span", { class: "num", text: String(EV.cpu[i]) }),
+            el("span", { text: EV.comms[EV.comm[i]] + "-" + EV.pid[i] }),
+            el("span", { text: EV.names[EV.name[i]] }),
+            el("span", { class: "txt", text: EV.text[i], title: EV.text[i] }));
+          r.addEventListener("click", () => pickRow(i));
+          r.addEventListener("dblclick", () => focusRow(i));
+          frag.append(r);
+        }
+        inner.replaceChildren(frag);
+      }
+      function rowPid(i) {
+        // idle (pid 0) is not drawn: use the task the event is about (wakeup / switch-in target)
+        let pid = EV.pid[i];
+        if (!pid) {
+          const m = /(?:^|\s)(?:next_pid|pid|child_pid)=(\d+)/.exec(EV.text[i]);
+          pid = m ? +m[1] : 0;
+        }
+        return pid;
+      }
+      function pickRow(i) {
+        cur = i;
+        const us = EV.ts[i] / 1000;
+        mark = [us, us];
+        const pid = rowPid(i);
+        if (pid && !(sel && sel.kind === "pid" && sel.pid === pid)) select({ kind: "pid", pid }, false, true);
+        else { draw(); paint(); }
+      }
+      // double-click: zoom the timeline around the event (±1 ms, or keep a narrower view)
+      function focusRow(i) {
+        pickRow(i);
+        const us = EV.ts[i] / 1000;
+        const span = Math.min(v1 - v0, 2000);
+        keepCur = true;
+        setView(us - span / 2, us + span / 2);
+        cv.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      // scroll to the first related event at/after t (ns), preferring one on the given cpu
+      function reveal(tns, cpu, soft) {
+        let k = 0;
+        while (k < rows.length && EV.ts[rows[k]] < tns) k++;
+        let best = -1;
+        for (let j = k, lim = soft ? rows.length : k + 5000; j < rows.length && j < lim; j++) {
+          if (related(rows[j])) { if (best < 0) best = j; if (EV.cpu[rows[j]] === cpu) { best = j; break; } }
+        }
+        if (best < 0) {
+          if (soft) return;
+          best = Math.min(k, rows.length - 1);
+        }
+        if (best < 0) return;
+        if (!soft) cur = rows[best];
+        scroller.scrollTop = Math.max(0, best * RH - VIEW_H / 3);
+        paint();
+      }
+      // matching events to draw on the timeline (null when no filter is set or the toggle is off)
+      function ticks() { return showOnTl && matches && matches.length ? matches : null; }
+      // nearest tick on `cpu` within tol us of t us
+      function tickAt(cpu, t, tol) {
+        const tk = ticks();
+        if (!tk) return -1;
+        let best = -1, bd = Infinity;
+        for (let k = mLower((t - tol) * 1000); k < tk.length && EV.ts[tk[k]] <= (t + tol) * 1000; k++) {
+          const i = tk[k];
+          if (EV.cpu[i] !== cpu) continue;
+          const d = Math.abs(EV.ts[i] / 1000 - t);
+          if (d < bd) { bd = d; best = i; }
+        }
+        return best;
+      }
+      function pickAndShow(i) {
+        pickRow(i);
+        const k = rows.indexOf(i);
+        if (k >= 0) { scroller.scrollTop = Math.max(0, k * RH - VIEW_H / 2 + RH / 2); paint(); }
+      }
+      function describe(i) {
+        return { name: EV.names[EV.name[i]], t: EV.ts[i] / 1e9, cpu: EV.cpu[i],
+                 who: EV.comms[EV.comm[i]] + "-" + EV.pid[i], text: EV.text[i] };
+      }
+      scroller.addEventListener("scroll", () => requestAnimationFrame(paint));
+      return { refresh, reveal, ticks, tickAt, pickAndShow, describe, shapeOf, schedOn, ovOn,
+               ts: (i) => EV.ts[i], cpu: (i) => EV.cpu[i] };
+    }
+
+    redraws.add(() => { density = null; draw(); });
+    requestAnimationFrame(() => { draw(); if (evList) evList.refresh(); applyPendingZoom(); });
     c.dataset.timeline = 1;
     return c;
   }

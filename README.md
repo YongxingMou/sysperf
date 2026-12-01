@@ -3,7 +3,7 @@
 板子上用 `trace-cmd` 采集 ftrace 事件，同时把 `/proc` 计数器周期性写进 `trace_marker`；
 PC 上用 Python 解析 `trace.dat`，生成文本报告和一个离线可用的 Web 报告（单个 HTML 文件）。
 不依赖 Perfetto 等外部工具，PC 端只需要 Python 3 标准库和一个 host 版 `trace-cmd`
-（默认用 `../host-install/bin/trace-cmd`）。
+（默认用 `/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/host-install/bin/trace-cmd`）。
 
 ```
 板子  sysperf-record.sh ──trace-cmd record──> /sysperf/<name>/{trace.dat,meta.txt,stat.txt}
@@ -16,7 +16,7 @@ PC    sysperf.py analyze ──trace-cmd report -R──> 各分析模块 ──
 | 路径 | 说明 |
 |---|---|
 | `sysperf-record.sh` | 板端采集脚本（busybox sh 即可） |
-| `bin/trace-cmd` | 静态 arm64 trace-cmd（strip 过），由 `../trace-cmd` 交叉编译 |
+| `bin/trace-cmd` | 静态 arm64 trace-cmd（strip 过），由 `/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/trace-cmd` 交叉编译 |
 | `sysperf.py` | PC 端入口：`analyze` / `serve` |
 | `spa/` | 分析器：`reader.py` 解析、`core.py` 框架、`analyzers/*.py` 各模块、`web/` 前端 |
 | `board/t3k.py` | 通过 t3000 bridge 操作板子：`shell` / `bg` / `push` / `pull` |
@@ -30,15 +30,29 @@ PC    sysperf.py analyze ──trace-cmd report -R──> 各分析模块 ──
 
 ```bash
 export PATH=/local/mnt/workspace/yyj/python_env/venv/bin:$PATH
-cd /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf
 
-python board/run.py idle -- -t 10                       # 空载 10 秒，默认模块
-python board/run.py mix --workload board/mix.sh -- -m all   # 跑负载脚本，全部模块
-python board/run.py ui --serve -- -m sched,gpu,display -t 20     # 采完直接起 Web 服务
-python board/run.py kp --workload board/mix.sh -- -m sched,display -k 'p:my_commit msm_atomic_commit_tail' -k 'r:my_commit_ret msm_atomic_commit_tail'
+# 空载 10 秒，默认模块
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/run.py idle -- -t 10
+
+# 跑负载脚本，全部模块
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/run.py mix --workload /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/mix.sh -- -m all
+
+# 采完直接起 Web 服务
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/run.py ui --serve -- -m sched,gpu,display -t 20
+
+# 自定义 kprobe（入口 / 返回自动配对出耗时）
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/run.py kp --workload /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/mix.sh -- -m sched,display \
+    -k 'p:my_commit msm_atomic_commit_tail state=$arg1:x64' \
+    -k 'r:my_commit_ret msm_atomic_commit_tail'
+
 # KMS 提交路径，按测试步骤分析（测试程序用 --push 一起推到 /sysperf_bin）
-python board/run.py kms --workload board/kms_steps.sh --push <path>/kms_steps -- -m sched,irq,kms -b 32768
-python board/run.py modetest --workload board/modetest_steps.sh --push <path>/modetest:/sysperf_bin/modetest -- -m sched,irq,kms -b 65536
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/run.py kms --workload /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/kms_steps.sh \
+    --push /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/upstream_linux-next/linux-sheepdog/Chip_doc/hamoa_evk_doc/mdss/learn_mdss_dpu/kms_steps/scripts/kms_steps \
+    -- -m sched,irq,kms -b 32768
+
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/run.py modetest --workload /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/board/modetest_steps.sh \
+    --push /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/modetest:/sysperf_bin/modetest \
+    -- -m sched,irq,kms -b 65536
 ```
 
 `--push LOCAL[:REMOTE]` 可以重复，把测试程序、数据等推到板上（默认 `/sysperf_bin/<文件名>`，并 `chmod 755`）。
@@ -48,15 +62,14 @@ python board/run.py modetest --workload board/modetest_steps.sh --push <path>/mo
 
 ## 查看结果
 
-`run.py` 跑完会自动分析，结果在 `data/<name>/`：`trace.dat`、`meta.txt`、`stat.txt`，
-报告在 `data/<name>/report/`：`report.html`、`report.txt`、`report.json`。下面以 `kp` 为例：
+`run.py` 跑完会自动分析，结果在 `/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/data/<name>/`：`trace.dat`、`meta.txt`、`stat.txt`，
+报告在 `/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/data/<name>/report/`：`report.html`、`report.txt`、`report.json`。下面以 `kp` 为例：
 
 1. 终端里直接看文本报告
 
    ```bash
-   cd /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf
-   less data/kp/report/report.txt
-   grep -A20 "my_commit 次数" data/kp/report/report.txt     # 只看 kprobe 配对结果
+   less /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/data/kp/report/report.txt
+   grep -A20 "my_commit 次数" /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/data/kp/report/report.txt     # 只看 kprobe 配对结果
    ```
 
 2. 浏览器打开 Web 报告（推荐）
@@ -71,19 +84,22 @@ python board/run.py modetest --workload board/modetest_steps.sh --push <path>/mo
 
    ```bash
    export PATH=/local/mnt/workspace/yyj/python_env/venv/bin:$PATH
-   cd /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf
-   python sysperf.py serve data/kp/report --port 8000
+   python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/sysperf.py serve /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/data/kp/report --port 8000
    # 浏览器打开 http://<这台 Linux 的 IP>:8000/report.html ，Ctrl+C 停止
    ```
 
    也可以在 `run.py` 的 `--` 前面加 `--serve`，采完直接起服务。
 
-不用重新录就能换参数再分析，比如只看前 3 秒：`python sysperf.py analyze data/kp --end 3`。
+不用重新录就能换参数再分析，比如只看前 3 秒：
+
+```bash
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/sysperf.py analyze /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/data/kp --end 3
+```
 
 ## 板端采集
 
 ```
-sysperf-record.sh [-t sec] [-m mods] [-e sys:evt]... [-k kprobe]... [-o dir] [-b kb] [-i ms] [-r ms] [-- command]
+sh /sysperf_bin/sysperf-record.sh [-t sec] [-m mods] [-e sys:evt]... [-k kprobe]... [-o dir] [-b kb] [-i ms] [-r ms] [-- command]
 ```
 
 | 模块 | 事件 | 板上额外采样 |
@@ -139,7 +155,37 @@ sysperf-record.sh [-t sec] [-m mods] [-e sys:evt]... [-k kprobe]... [-o dir] [-b
 | 事件 / Probes | 所有事件计数、未分析事件（kprobe 等）、trace_marker、ring buffer 丢失 |
 
 交互：
-- 时间线：滚轮缩放，拖动平移，双击复位；可以按名称或 PID 高亮任务；鼠标悬停显示任务、开始时间和时长
+- 时间线
+  - 缩放 / 平移：滚轮或 W / S 缩放（以鼠标位置为中心），拖动、Shift+滚轮或 A / D 平移，0 或双击空白处复位，Esc 清除高亮；
+    状态栏显示当前范围、跨度和「1 px ≈ 多少时间」，时间精度随跨度自动调整（最细到 us）
+  - 顶部「全局 CPU 忙碌」总览条：整个采集期间的 CPU 忙碌密度（相对最高时刻），框出当前视图；
+    拖动框平移，点击跳过去，在框外拖选直接放大
+  - 时间轴上的竖线 + 文字：用户写进 trace_marker 的打点（如 `MT_STEP xxx begin`），能直接看出测试步骤的边界
+  - CPU 行按 cpufreq policy（cluster）分组，隔行底色；每个 CPU 下面的细条是 irq、kms 等 overlay，左边标着名字
+  - 切片够宽时直接写名称（更宽时带 PID），文字按底色自动选黑 / 白；悬停加描边，提示框显示任务、时长和起止时间
+  - 点图例（前 7 个名称、「其它」、irq/softirq 等细条）：高亮这一类，其余变淡，再点一次取消；也可以在「高亮」框输入名称或 PID
+  - 单击切片：高亮这个 PID，下面的事件列表滚到这个切片开始时刻的事件；双击切片：放大到这个切片（带前后文）
+  - 时间线下面的「记录的事件（当前视图）」：列出当前时间范围内的原始事件（时间、CPU、任务、事件名、字段），
+    随缩放 / 平移更新；和高亮相关的行（事件头里的 pid，或字段里 `pid=` / `next_pid=` / `prev_pid=` 等于它）会着色，
+    勾选「只显示高亮相关」只看这些
+    - 过滤：「事件类型」多选面板 + 文本框（匹配事件名或字段），两者同时生效；
+      计数里的「全部匹配」是整个采集中符合条件的事件数
+    - 「事件类型」面板按 trace 的 system 分组（sched、irq、power、dpu、drm、drm_msm_atomic、rpm、kprobes……，
+      来自 `trace-cmd report -E`），组和事件都带次数，按次数排序：勾组名 = 整组；展开（▸）后可以只勾组里的几个事件；
+      不同组的事件可以一起勾；组的复选框显示全选 / 部分选；面板里可以搜索，「全选」「清空」，Esc 或点外面关闭。
+      默认全部勾选（按钮显示「全部（N 种）」），去掉不要的；只去掉少数时按钮显示「除 xxx（整组）外全部」
+    - 勾选也作用在 CPU 时间线上：
+      - 来源事件都没勾的细条行直接隐藏（irq/softirq ← `irq_handler_*` / `softirq_*`，
+        kms commit ← `msm_atomic*` / `kms_*` / `dpu_*` / `drm_vblank*`），图例里划掉
+      - 没勾 `sched_switch` 时任务切片变淡，只作背景，图例里的任务按钮划掉
+      - 不是全选时，勾选的事件画成刻度（见下）；视图内超过 4000 个时不逐个画，状态栏提示放大后再看，总览条照样标出位置
+    - 「在时间线上标出」（默认打开）：设了过滤条件（没有全选事件类型，或填了文本）时，匹配的事件画在各自 CPU 行上，
+      单独的事件是带帽的竖线，挤在一起（相邻不到 6 px）的缩成行顶的短刻度，不挡住下面的切片；
+      选了多种事件时，帽的形状按勾选顺序区分（▼ ■ ● ◆ ▲，超过 5 种循环使用），列表上方显示形状图例；
+      顶部总览条也标出它们在整个采集中的位置；悬停刻度看事件内容，单击刻度在列表里定位这条事件
+    - 单击一行：高亮它的 PID（`<idle>-0` 的行取字段里被唤醒或被切换上来的 PID），并在时间线上画一条竖线标出事件时刻
+    - 双击一行：同上，并把时间线聚焦到这个事件前后约 1 ms（当前视图更窄时保持当前跨度），列表停在这一行
+  - 原始事件默认最多保存 30 万条（`--max-events`，0 表示不保存）；超过时只保存前面的，用 `--start/--end` 看后面的时间段
 - 表格：点表头排序，支持过滤、CSV 导出；带「… s」的时间列可以点击，会跳到时间线上的对应位置，并标出那一段
 - 热力图：点格子跳到时间线的对应时间段
 - 折线图：拖选放大，双击复位；每个图下面都有「数据表」
@@ -148,12 +194,12 @@ sysperf-record.sh [-t sec] [-m mods] [-e sys:evt]... [-k kprobe]... [-o dir] [-b
 ## 分析选项
 
 ```
-sysperf.py analyze <dir|trace.dat> [-o outdir] [-m sched,irq,...] [--start S] [--end S]
-                   [--top 30] [--buckets 400] [--max-slices 600000] [--serve]
+python /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/sysperf.py analyze <dir|trace.dat> [-o outdir] [-m sched,irq,...] [--start S] [--end S]
+                   [--top 30] [--buckets 400] [--max-slices 600000] [--max-events 300000] [--serve]
 ```
 
 `--start/--end` 只分析一段时间窗口（单位秒，从 trace 开始算）；trace 很大时，`--max-slices` 限制时间线上保留的切片数。
-参考速度：200 万个事件约 15 秒，生成的 HTML 约 7.5MB。
+参考速度：200 万个事件约 19 秒；HTML 大小主要取决于保存的原始事件数（14 万条约 9MB，30 万条约 32MB）。
 
 ## 新增分析模块
 
@@ -190,22 +236,22 @@ Web 和文本报告会自动渲染，不需要写前端代码。
 
 ## 编译 bin/trace-cmd
 
-`bin/` 不进 git，需要时从 `../trace-cmd` 交叉编译一个静态 arm64 版本，依赖用 `../arm64-sysroot` 里的
-libtraceevent / libtracefs / libzstd 静态库：
+`bin/` 不进 git，需要时从 `/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/trace-cmd` 交叉编译一个静态 arm64 版本，依赖用
+`/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/arm64-sysroot` 里的 libtraceevent / libtracefs / libzstd 静态库：
 
 ```bash
+SR=/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/arm64-sysroot/usr
 cd /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/trace-cmd
-SR=$(realpath ../arm64-sysroot/usr)
 PKG_CONFIG_LIBDIR=$SR/lib64/pkgconfig:$SR/lib/pkgconfig \
 make CROSS_COMPILE=aarch64-linux-gnu- CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar \
   NO_PYTHON=1 NO_AUDIT=1 LDFLAGS="-static" EXTRA_CFLAGS="-I$SR/include" -j$(nproc) trace-cmd
-mkdir -p ../sysperf/bin
-aarch64-linux-gnu-strip -o ../sysperf/bin/trace-cmd tracecmd/trace-cmd
+mkdir -p /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/bin
+aarch64-linux-gnu-strip -o /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/sysperf/bin/trace-cmd /local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/github/tools/trace-cmd/tracecmd/trace-cmd
 ```
 
 ## 内核配置
 
-板子内核需要的选项（`arch/arm64/configs/defconfig`）。缺了某个事件时，采集脚本会自动跳过，
+板子内核需要的选项（`/local/mnt/workspace/yyj/develop_linux/git-repository/Talos_repository/upstream_linux-next/linux-sheepdog/linux-next/arch/arm64/configs/defconfig`）。缺了某个事件时，采集脚本会自动跳过，
 并在 `meta.txt` 的 `missing_events` 里列出来，报告里对应页面不会出现。
 
 | 选项 | 用途 | 缺了会怎样 |

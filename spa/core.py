@@ -9,6 +9,7 @@ widgets generically, so a new analyzer needs no UI code.
 """
 import heapq
 import math
+from array import array
 
 from .reader import parse_fields
 
@@ -36,6 +37,9 @@ class Context:
         self.cpu_info = {}      # cpu -> {cur,min,max,policy,cluster,capacity}
         self.idle_names = {}    # cpu -> [state names]
         self.overlays = []      # extra timeline rows filled by analyzers in finish()
+        self.raw = RawEvents(t0, opts.max_events) if opts.max_events else None
+        self.user_marks = []    # [us since t0, text] of user trace_marker lines (timeline flags)
+        self.event_system = {}  # event name -> trace system (sched, irq, kprobes, ...)
         self.nbuckets = opts.buckets
 
     @property
@@ -76,6 +80,51 @@ class Context:
         if info and "policy" in info:
             return "cpu%d (p%s)" % (cpu, info["policy"])
         return "cpu%d" % cpu
+
+
+class RawEvents:
+    """The raw events of the capture for the event list under the CPU timeline, column-wise
+    (ts in ns since the trace start, interned event and comm names), capped at `cap`."""
+
+    def __init__(self, t0, cap):
+        self.t0 = t0
+        self.cap = cap
+        self.ts = array("q")
+        self.cpu = array("h")
+        self.pid = array("i")
+        self.name = array("H")
+        self.comm = array("I")
+        self.text = []
+        self.names = {}
+        self.comms = {}
+        self.dropped = 0
+
+    @staticmethod
+    def _intern(d, k):
+        i = d.get(k)
+        if i is None:
+            i = d[k] = len(d)
+        return i
+
+    def add(self, ev, text=None):
+        if len(self.text) >= self.cap:
+            self.dropped += 1
+            return
+        self.ts.append(ev.ts - self.t0)
+        self.cpu.append(ev.cpu)
+        self.pid.append(ev.pid)
+        self.name.append(self._intern(self.names, ev.name))
+        self.comm.append(self._intern(self.comms, ev.comm))
+        self.text.append(ev.rest if text is None else text)
+
+    def export(self, systems=None):
+        """systems: {event name: trace system} to group the event types in the UI."""
+        systems = systems or {}
+        names = list(self.names)
+        return {"ts": list(self.ts), "cpu": list(self.cpu), "pid": list(self.pid),
+                "name": list(self.name), "comm": list(self.comm), "text": self.text,
+                "names": names, "systems": [systems.get(n, "other") for n in names],
+                "comms": list(self.comms), "dropped": self.dropped}
 
 
 class Analyzer:
@@ -303,6 +352,6 @@ def text(title, body):
     return {"type": "text", "title": title, "body": body}
 
 
-__all__ = ["register", "REGISTRY", "Context", "Analyzer", "Stat", "TopN", "percentile",
+__all__ = ["register", "REGISTRY", "Context", "RawEvents", "Analyzer", "Stat", "TopN", "percentile",
            "lat_hist", "lttb", "step_points", "rate_points", "tiles", "tile", "table", "line", "bars",
            "hist", "stack", "heatmap", "text", "parse_fields", "NS_PER_MS", "NS_PER_S"]

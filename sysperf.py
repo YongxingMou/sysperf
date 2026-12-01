@@ -74,6 +74,8 @@ def main():
     s.add_argument("--buckets", type=int, default=400, help="time buckets for heatmaps / rates")
     s.add_argument("--max-slices", type=int, default=600000,
                    help="cap on timeline slices kept for the web UI")
+    s.add_argument("--max-events", type=int, default=300000,
+                   help="raw events kept for the event list under the CPU timeline (0: none)")
     s.add_argument("--rows", type=int, default=15, help="rows per table in report.txt")
     s.add_argument("--trace-cmd", help="host trace-cmd binary")
     s.add_argument("-q", "--quiet", action="store_true", help="do not print the text report")

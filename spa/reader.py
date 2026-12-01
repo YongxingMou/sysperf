@@ -114,6 +114,17 @@ class Trace:
                 stats[cpu][m.group(1)] = int(m.group(2))
         return stats
 
+    def event_systems(self):
+        """{event name: system} of every event format stored in the trace (trace-cmd report -E)."""
+        if self.text:
+            return {}
+        out = {}
+        for line in self._run("-E").splitlines():
+            sysname, sep, name = line.strip().partition(":")
+            if sep and name and name not in out:
+                out[name] = sysname
+        return out
+
     def events(self):
         if self.text:
             fh = open(self.path, errors="replace")
