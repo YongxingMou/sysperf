@@ -1,0 +1,8 @@
+# captures pulled from the board and the generated reports
+data/
+
+# static arm64 trace-cmd, rebuilt from ../trace-cmd (see README)
+bin/
+
+__pycache__/
+*.pyc
